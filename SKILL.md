@@ -10,6 +10,11 @@ description: >
   Gateway (WebSocket); no public webhook or Caddy route required.
 type: communication
 
+c4:
+  delivery: stdin
+c4_capabilities:
+  attachments: true
+
 lifecycle:
   npm: true
   service:
@@ -66,9 +71,11 @@ Zylos agent over the C4 communication bridge.
 # Admin CLI -- manage owner, access policies, and per-channel allowlist
 node ~/zylos/.claude/skills/discord/scripts/admin.js --help
 
-# Outbound (used by C4 to deliver agent replies; message is read from stdin)
+# Direct text send (legacy endpoint-only stdin)
 cat message.txt | node ~/zylos/.claude/skills/discord/scripts/send.js "<endpoint>"
 ```
+
+Send images and files per the comm-bridge rules.
 
 - **Connection:** Gateway WebSocket (discord.js v14). No webhook / Caddy route.
 - **Setup:** bot token + enable Message Content Intent + invite the bot to a server.

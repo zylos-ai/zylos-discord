@@ -4,6 +4,8 @@
  *
  * Usage:
  *   node scripts/send.js <endpoint_id> "message text"
+ *   node scripts/send.js <endpoint_id> < message.txt
+ *   node scripts/send.js < delivery-packet.json
  */
 
 import { fileURLToPath } from 'node:url';
@@ -21,6 +23,9 @@ import { getInternalToken } from '../src/lib/recording.js';
 const API = process.env.DISCORD_API_BASE || 'https://discord.com/api/v10';
 const MAX_LENGTH = 2000;
 const MAX_MEDIA_BYTES = 10 * 1024 * 1024;
+// Discord's Create Message limit includes multipart headers and payload_json.
+const MAX_REQUEST_BYTES = 25 * 1024 * 1024;
+const MAX_ATTACHMENTS = 10;
 const MAX_THREAD_TITLE_LENGTH = 100;
 const MAX_POLL_QUESTION_LENGTH = 300;
 const MAX_POLL_ANSWER_LENGTH = 55;
@@ -29,15 +34,23 @@ const CHUNK_DELAY_MS = 400;
 const IS_DIRECT = process.argv[1] === fileURLToPath(import.meta.url);
 
 const args = process.argv.slice(2);
-const shouldReadStdin = IS_DIRECT && args.length < 2 && !process.stdin.isTTY;
-if (IS_DIRECT && (!args[0] || (args.length < 2 && !shouldReadStdin))) {
-  console.error('Usage: send.js <endpoint_id> [message]');
-  process.exit(1);
+let delivery = { endpointId: args[0], content: args.slice(1).join(' '), attachments: [] };
+if (IS_DIRECT && args.length < 2) {
+  if (process.stdin.isTTY) {
+    console.error('Usage: send.js <endpoint_id> [message], or pipe a delivery packet with no arguments');
+    process.exit(1);
+  }
+  try {
+    const input = await readStdin();
+    delivery = args.length === 0 ? parseDeliveryPacket(input) : { ...delivery, content: input };
+  } catch (err) {
+    console.error(`Error: ${err.message}`);
+    process.exit(1);
+  }
 }
 
-const endpoint = parseEndpoint(args[0]);
-const argMessage = args.slice(1).join(' ');
-const message = shouldReadStdin ? await readStdin(process.stdin) : argMessage;
+const endpoint = parseEndpoint(delivery.endpointId);
+const { content: message, attachments } = delivery;
 const correlationId = safeCorrelationId(endpoint.req);
 
 if (IS_DIRECT && !endpoint.channelId) {
@@ -75,6 +88,40 @@ export async function readStdin(stdin = process.stdin) {
     chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)));
   }
   return Buffer.concat(chunks).toString('utf8');
+}
+
+function parseDeliveryPacket(input) {
+  let packet;
+  try {
+    packet = JSON.parse(input);
+  } catch {
+    throw new Error('delivery packet is not valid JSON');
+  }
+
+  const id = packet?.c4_id;
+  const validId = typeof id === 'string'
+    ? /^[1-9][0-9]{0,18}$/.test(id) && BigInt(id) <= 9223372036854775807n
+    : Number.isSafeInteger(id) && id > 0;
+  if (packet?.version !== 1 || !validId || packet.channel !== 'discord'
+      || !(packet.endpoint_id === null || typeof packet.endpoint_id === 'string')
+      || typeof packet.session_group !== 'string' || typeof packet.content !== 'string'
+      || Object.keys(packet).some((key) => !['version', 'c4_id', 'channel', 'endpoint_id', 'session_group', 'content', 'attachments'].includes(key))) {
+    throw new Error('invalid Discord delivery packet');
+  }
+
+  const items = Object.hasOwn(packet, 'attachments') ? packet.attachments : [];
+  if (Object.hasOwn(packet, 'attachments') && (!Array.isArray(items) || items.length < 1 || items.length > MAX_ATTACHMENTS)) {
+    throw new Error(`attachments must contain 1-${MAX_ATTACHMENTS} files`);
+  }
+  for (const [index, item] of items.entries()) {
+    if (!item || !['image', 'file'].includes(item.kind)
+        || typeof item.path !== 'string' || !path.isAbsolute(item.path)
+        || typeof item.name !== 'string' || !item.name || item.name.includes('/')
+        || Object.keys(item).length !== 3) {
+      throw new Error(`invalid attachment at index ${index}`);
+    }
+  }
+  return { endpointId: packet.endpoint_id, content: packet.content, attachments: items };
 }
 
 export function splitMessage(text, maxLen = MAX_LENGTH) {
@@ -640,6 +687,96 @@ async function sendMedia(filePath, { fallbackTitle = 'Shared file' } = {}) {
   return await uploadDiscordMedia(filePath);
 }
 
+function readAttachmentFiles(items) {
+  let total = 0;
+  return items.map(({ path: filePath, name }) => {
+    const stat = validateMediaFile(filePath);
+    if (total + stat.size > MAX_REQUEST_BYTES) {
+      throw new Error('attachment request exceeds 25 MiB');
+    }
+    const bytes = fs.readFileSync(filePath);
+    if (bytes.length > MAX_MEDIA_BYTES) throw new Error('file exceeds 10MB');
+    total += bytes.length;
+    return { name, blob: new Blob([bytes]) };
+  });
+}
+
+async function attachmentRequest(files, payload) {
+  const form = new FormData();
+  form.append('payload_json', JSON.stringify(payload));
+  for (const [index, { name, blob }] of files.entries()) {
+    form.append(`files[${index}]`, blob, name);
+  }
+  const encoded = new Response(form);
+  const body = await encoded.arrayBuffer();
+  if (body.byteLength > MAX_REQUEST_BYTES) throw new Error('attachment request exceeds 25 MiB');
+  return {
+    method: 'POST',
+    headers: {
+      Authorization: `Bot ${getResolvedBotToken()}`,
+      'Content-Type': encoded.headers.get('content-type')
+    },
+    body
+  };
+}
+
+async function postAttachments(url, request) {
+  const res = await discordRequest(url, request);
+  if (!res.ok) {
+    const err = new Error(`Discord API ${res.status}`);
+    err.status = res.status;
+    throw err;
+  }
+  try {
+    return await res.json();
+  } catch {
+    return null;
+  }
+}
+
+async function sendWithAttachments(text, files) {
+  const chunks = splitMessage(applyTextMode(text));
+  const content = chunks.pop();
+  const target = await resolveSendTarget();
+  const fallbackTitle = 'Shared file';
+  const payload = {
+    ...(content === undefined ? {} : { content }),
+    allowed_mentions: { parse: [] }
+  };
+
+  if (target.forumRoot && chunks.length === 0) {
+    const request = await attachmentRequest(files, {
+      name: deriveThreadTitle(text, fallbackTitle),
+      message: payload
+    });
+    return forumThreadReceipt(await postAttachments(`${API}${Routes.threads(endpoint.channelId)}`, request));
+  }
+
+  const request = await attachmentRequest(files, endpoint.msg
+    ? { ...payload, message_reference: { message_id: endpoint.msg } }
+    : payload);
+
+  let channelId = endpoint.channelId;
+  for (const [index, chunk] of chunks.entries()) {
+    if (index === 0 && target.forumRoot) {
+      const receipt = await createForumThread(chunk, { titleSource: text, fallbackTitle });
+      if (!receipt?.channel_id) throw new Error('Discord did not return a forum thread ID');
+      channelId = receipt.channel_id;
+    } else {
+      await sendDiscordMessage(chunk, { channelId });
+    }
+    await sleep(CHUNK_DELAY_MS);
+  }
+
+  const url = channelUrl(channelId, '/messages');
+  try {
+    return await postAttachments(url, request);
+  } catch (err) {
+    if (!endpoint.msg || !err.status) throw err;
+    return await postAttachments(url, await attachmentRequest(files, payload));
+  }
+}
+
 export function formatReceipt(receipt, fallbackChannelId = endpoint.channelId) {
   const messageId = receipt?.id ? String(receipt.id) : null;
   const channelId = receipt?.channel_id ? String(receipt.channel_id) : String(fallbackChannelId || '');
@@ -733,12 +870,23 @@ async function main() {
     process.exit(1);
   }
 
-  if (!message) {
+  if (!message && attachments.length === 0) {
     console.error('Error: no message provided');
     process.exit(1);
   }
 
   try {
+    if (attachments.length > 0) {
+      const files = readAttachmentFiles(attachments);
+      await assertOutboundAllowed();
+      const receipt = await sendWithAttachments(message, files);
+      if (message) await recordOutgoing(message);
+      await cleanup();
+      printReceipt(receipt);
+      console.log('Attachments sent successfully');
+      return;
+    }
+
     if (message.trim() === '[SKIP]') {
       await cleanup();
       console.log('Skipped');
@@ -799,7 +947,7 @@ async function main() {
     printReceipt(receipt);
     console.log('Message sent successfully');
   } catch (err) {
-    await cleanup();
+    if (attachments.length === 0) await cleanup();
     console.error(`Error: ${err.message}`);
     process.exit(err instanceof OutboundBlockedError ? EXIT_OUTBOUND_BLOCKED : 1);
   }

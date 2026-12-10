@@ -57,6 +57,19 @@ function makeHome({ port, textMode = 'markdown', policy = {} }) {
   return home;
 }
 
+function corePacket(content, fields = {}) {
+  return JSON.stringify({
+    version: 1, c4_id: 28, channel: 'discord', endpoint_id: 'chan1',
+    session_group: 'discord:channel-chan1', content, ...fields
+  });
+}
+
+function makeAttachment(home, name = 'original.txt', bytes = 'attachment bytes') {
+  const filePath = path.join(home, 'resolved.txt');
+  fs.writeFileSync(filePath, bytes);
+  return { kind: 'file', path: filePath, name };
+}
+
 function parseRequestBody(req, bodyText) {
   const contentType = req.headers['content-type'] || '';
   if (!bodyText) return null;
@@ -64,7 +77,8 @@ function parseRequestBody(req, bodyText) {
     const payloadMatch = bodyText.match(/name="payload_json"\r\n\r\n([\s\S]*?)\r\n--/);
     return {
       payload_json: payloadMatch ? JSON.parse(payloadMatch[1]) : null,
-      multipart: true
+      multipart: true,
+      filenames: [...bodyText.matchAll(/name="files\[\d+\]"; filename="([^"]*)"/g)].map((match) => match[1])
     };
   }
   return JSON.parse(bodyText);
@@ -125,6 +139,11 @@ async function withFakeServers(fn, { channelTypes = {}, channelRecipients = {}, 
       }
 
       if (req.method === 'POST' && req.url?.startsWith('/channels/')) {
+        if (body?.payload_json?.message_reference?.message_id === 'missing') {
+          res.writeHead(404, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ message: 'Unknown Message' }));
+          return;
+        }
         messageSeq += 1;
         const channelId = req.url.split('/')[2];
         res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -582,6 +601,141 @@ Release now?
       expect(result.stdout).toContain('RECEIPT {"messageId":"sent-1","channelId":"chan1"}');
       expect(requests.find((req) => req.url === '/channels/chan1/messages')?.body.content).toBe('hello from stdin');
     });
+  });
+
+  it('distinguishes the same JSON bytes in zero-argument stdin, endpoint-only stdin and argv', async () => {
+    await withFakeServers(async ({ port, requests }) => {
+      const env = { HOME: makeHome({ port }), DISCORD_API_BASE: `http://127.0.0.1:${port}` };
+      const packet = corePacket('packet body');
+      expect((await runSend([], { input: packet, env })).code).toBe(0);
+      expect((await runSend(['chan1'], { input: packet, env })).code).toBe(0);
+      expect((await runSend(['chan1', 'old', 'core'], { env })).code).toBe(0);
+      expect((await runSend([], { input: 'plain stdin', env })).code).toBe(1);
+      expect(requests.filter(({ url, method }) => url === '/channels/chan1/messages' && method === 'POST')
+        .map(({ body }) => body.content)).toEqual(['packet body', packet, 'old core']);
+    });
+  });
+
+  it('uploads the body and image together using the packet filename and records only the body', async () => {
+    await withFakeServers(async ({ port, requests }) => {
+      const home = makeHome({ port });
+      const env = { HOME: home, DISCORD_API_BASE: `http://127.0.0.1:${port}` };
+      const image = { ...makeAttachment(home, 'image.png'), kind: 'image' };
+      const result = await runSend([], { input: corePacket('Image caption', { attachments: [image] }), env });
+      expect(result.code).toBe(0);
+      expect(result.stdout).toContain('RECEIPT {"messageId":"sent-1","channelId":"chan1"}');
+      expect(requests.filter(({ url }) => url === '/channels/chan1/messages').map(({ body }) => body)).toEqual([{
+        multipart: true, filenames: ['image.png'],
+        payload_json: { content: 'Image caption', allowed_mentions: { parse: [] } }
+      }]);
+      expect(requests.find(({ url }) => url === '/internal/record-outgoing')?.body).toEqual({
+        channelId: 'chan1', text: 'Image caption'
+      });
+    });
+  });
+
+  it.each([2, 10])('sends %i files without a separate empty message', async (count) => {
+    await withFakeServers(async ({ port, requests }) => {
+      const home = makeHome({ port });
+      const env = { HOME: home, DISCORD_API_BASE: `http://127.0.0.1:${port}` };
+      const file = makeAttachment(home);
+      const attachments = Array.from({ length: count }, (_, index) => ({ ...file, name: `file-${index}.txt` }));
+      expect((await runSend([], { input: corePacket('', { attachments }), env })).code).toBe(0);
+      expect(requests.filter(({ url }) => url === '/channels/chan1/messages').map(({ body }) => body)).toEqual([{
+        multipart: true, filenames: attachments.map(({ name }) => name),
+        payload_json: { allowed_mentions: { parse: [] } }
+      }]);
+      expect(requests.some(({ url }) => url === '/internal/record-outgoing')).toBe(false);
+    });
+  });
+
+  it('rejects invalid counts, missing paths, and unreadable files before sending', async () => {
+    await withFakeServers(async ({ port, requests }) => {
+      const home = makeHome({ port });
+      const env = { HOME: home, DISCORD_API_BASE: `http://127.0.0.1:${port}` };
+      const file = makeAttachment(home);
+      const unreadable = path.join(home, 'unreadable.txt');
+      fs.writeFileSync(unreadable, 'private', { mode: 0o000 });
+      for (const attachments of [[], Array(11).fill(file), [file, { ...file, path: path.join(home, 'missing') }],
+        [file, { ...file, path: unreadable }]]) {
+        const result = await runSend([], { input: corePacket('Do not send', { attachments }), env });
+        expect(result.code).toBe(1);
+      }
+      expect(requests).toEqual([]);
+    });
+  });
+
+  it('counts multipart overhead and rejects an oversized request before sending any text chunks', async () => {
+    await withFakeServers(async ({ port, requests }) => {
+      const home = makeHome({ port });
+      const env = { HOME: home, DISCORD_API_BASE: `http://127.0.0.1:${port}` };
+      const attachments = [10, 10, 5].map((mib, index) => {
+        const name = `file-${index}.bin`;
+        const filePath = path.join(home, name);
+        fs.closeSync(fs.openSync(filePath, 'w'));
+        fs.truncateSync(filePath, mib * 1024 * 1024);
+        return { kind: 'file', path: filePath, name };
+      });
+      const input = corePacket('x'.repeat(2001), { attachments });
+      const result = await runSend([], { input, env });
+      expect(result.code).toBe(1);
+      expect(result.stderr).toContain('25 MiB');
+      expect(requests.some(({ method }) => method === 'POST')).toBe(false);
+    });
+  });
+
+  it('puts all files on the last chunk and retries its failed reply without the reference', async () => {
+    await withFakeServers(async ({ port, requests }) => {
+      const home = makeHome({ port });
+      const env = { HOME: home, DISCORD_API_BASE: `http://127.0.0.1:${port}` };
+      const file = makeAttachment(home);
+      const attachments = [file, { ...file, name: 'second.txt' }];
+      const input = corePacket(`${'x'.repeat(2000)}tail`, { attachments, endpoint_id: 'chan1|msg:missing' });
+      expect((await runSend([], { input, env })).code).toBe(0);
+      const posts = requests.filter(({ method, url }) => method === 'POST' && url === '/channels/chan1/messages');
+      expect(posts.map(({ body }) => body.multipart ? body.payload_json.content : body.content))
+        .toEqual(['x'.repeat(2000), 'tail', 'tail']);
+      expect(posts[1].body.payload_json.message_reference).toEqual({ message_id: 'missing' });
+      expect(posts[2].body.payload_json).not.toHaveProperty('message_reference');
+      expect(posts[2].body.filenames).toEqual(['original.txt', 'second.txt']);
+    });
+  });
+
+  it.each(['Forum title\nBody', ''])('creates one forum post with all files and body %j', async (content) => {
+    await withFakeServers(async ({ port, requests }) => {
+      const home = makeHome({ port });
+      const env = { HOME: home, DISCORD_API_BASE: `http://127.0.0.1:${port}` };
+      const file = makeAttachment(home);
+      const attachments = [file, { ...file, name: 'second.txt' }];
+      const input = corePacket(content, { attachments, endpoint_id: 'forum1' });
+      const result = await runSend([], { input, env });
+      expect(result.code).toBe(0);
+      expect(result.stdout).toContain('RECEIPT {"messageId":"thread-msg-1","channelId":"thread-1"}');
+      expect(requests.filter(({ method, url }) => method === 'POST' && url.startsWith('/channels/'))
+        .map(({ url, body }) => ({ url, body }))).toEqual([{
+        url: '/channels/forum1/threads',
+        body: { multipart: true, filenames: ['original.txt', 'second.txt'], payload_json: {
+          name: content ? 'Forum title' : 'Shared file',
+          message: { ...(content ? { content } : {}), allowed_mentions: { parse: [] } }
+        } }
+      }]);
+    }, { channelTypes: { forum1: 15 } });
+  });
+
+  it('keeps the final chunk and files in the thread created for a long forum post', async () => {
+    await withFakeServers(async ({ port, requests }) => {
+      const home = makeHome({ port });
+      const env = { HOME: home, DISCORD_API_BASE: `http://127.0.0.1:${port}` };
+      const attachments = [makeAttachment(home)];
+      const firstChunk = 'x'.repeat(2000);
+      const input = corePacket(`${firstChunk}tail`, { attachments, endpoint_id: 'forum1' });
+      expect((await runSend([], { input, env })).code).toBe(0);
+      const posts = requests.filter(({ method, url }) => method === 'POST' && url.startsWith('/channels/'));
+      expect(posts.map(({ url }) => url)).toEqual(['/channels/forum1/threads', '/channels/thread-1/messages']);
+      expect(posts[0].body.message.content).toBe(firstChunk);
+      expect(posts[1].body.payload_json.content).toBe('tail');
+      expect(posts[1].body.filenames).toEqual(['original.txt']);
+    }, { channelTypes: { forum1: 15 } });
   });
 
   it('sends link markers as bare URL content and rejects malformed links', async () => {
